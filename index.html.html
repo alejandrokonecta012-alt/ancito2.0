@@ -120,6 +120,15 @@ tr:hover td{background:#fafbfe}
    analyze() por un fetch a su backend (ver comentario "FUTURO API").
    ===================================================================== */
 
+/* =====================================================================
+   CONFIGURACIÓN DE SUPABASE  (pegá tus datos entre las comillas)
+   1) Ejecutá ancito_supabase.sql en Supabase > SQL Editor.
+   2) Supabase > Project Settings > API: copiá "Project URL" y la clave
+      "anon / publishable". Si quedan vacías, la app usa localStorage.
+   ===================================================================== */
+const SB_URL='https://uyixlnetzbqnryqsjchw.supabase.co';   // Ej: 'https://abcdefghij.supabase.co'
+const SB_KEY='sb_publishable_Ic5B3RO_y-ZTvJEnYYwMlA_XFBPGcZq';   // Ej: 'eyJhbGciOi...' o 'sb_publishable_...'
+
 /* ---------- 1. CONSTANTES Y ALMACENAMIENTO ---------- */
 const AREAS=['Retención','Cobranzas','Bajas','Reclamos','Consultas','Derivaciones','Otras'];
 const RESULTS=['Retención exitosa','Retención no exitosa','Baja concretada','Gestión de cobranza','Consulta informativa','Derivación','Gestión pendiente','No identificada'];
@@ -168,8 +177,62 @@ function seedKB(){return[
 let KB=LS.get(K.kb,null);if(!KB){KB=seedKB();LS.set(K.kb,KB)}
 let USERS=LS.get(K.users,[]);
 let LOG=LS.get(K.log,[]);
-let CFG=Object.assign({adminUser:'adminvero',adminPass:'Naranjo012$',th:30},LS.get(K.cfg,{}));
-const save={kb:()=>LS.set(K.kb,KB),users:()=>LS.set(K.users,USERS),log:()=>LS.set(K.log,LOG),cfg:()=>LS.set(K.cfg,CFG)};
+let CFG=Object.assign({adminUser:'adminvero',adminH:null,th:30},LS.get(K.cfg,{}));
+const save={
+  kb:()=>{LS.set(K.kb,KB);if(SB_ON)bg(pushTable('ancito_kb',KB))},
+  users:()=>{LS.set(K.users,USERS);if(SB_ON)bg(pushTable('ancito_users',USERS.map(userToRow)))},
+  log:()=>LS.set(K.log,LOG),
+  cfg:()=>{LS.set(K.cfg,CFG);if(SB_ON)bg(sb('ancito_cfg?on_conflict=id',{method:'POST',body:{id:'main',admin_user:CFG.adminUser,admin_h:CFG.adminH,th:CFG.th},prefer:'resolution=merge-duplicates,return=minimal'}))}
+};
+
+/* ===== SUPABASE: capa de datos (REST, sin librerías) ===== */
+const SB_ON=!!(SB_URL&&SB_KEY);
+async function sb(path,o={}){
+  const h={apikey:SB_KEY,'Content-Type':'application/json'};
+  if(SB_KEY.startsWith('eyJ'))h.Authorization='Bearer '+SB_KEY;
+  if(o.prefer)h.Prefer=o.prefer;
+  const r=await fetch(SB_URL.replace(/\/+$/,'')+'/rest/v1/'+path,{method:o.method||'GET',headers:h,body:o.body?JSON.stringify(o.body):undefined});
+  if(!r.ok)throw new Error(r.status+' '+(await r.text()));
+  const t=await r.text();return t?JSON.parse(t):[];
+}
+const bg=p=>p.catch(e=>{console.error(e);toast('Error con Supabase: '+String(e.message).slice(0,90))});
+const upsert=(tb,rows)=>rows.length?sb(tb+'?on_conflict=id',{method:'POST',body:rows,prefer:'resolution=merge-duplicates,return=minimal'}):Promise.resolve();
+async function pushTable(tb,rows){await upsert(tb,rows);await sb(tb+'?id=not.in.('+(rows.map(r=>r.id).join(',')||'-')+')',{method:'DELETE'})}
+/* Hash SHA-256 de contraseñas (no se guardan en texto plano). Sigue sin ser seguridad de producción. */
+async function hp(p){const s='ancito::'+p;
+  try{if(window.crypto&&crypto.subtle){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}}catch(e){}
+  let h=5381;for(const c of s)h=((h<<5)+h+c.charCodeAt(0))|0;return'f'+h}
+const userToRow=u=>({id:u.id,name:u.name,usr:u.user,h:u.h||'',active:u.active!==false,created:u.created||Date.now()});
+const rowToUser=r=>({id:r.id,name:r.name,user:r.usr,h:r.h,active:r.active,created:+r.created});
+const logToRow=x=>({id:x.id,ts:x.ts,usr:x.user,aname:x.name,txt:x.text,kbid:x.kbId||null,title:x.title||'',cat:x.cat,result:x.result,matched:!!x.matched,tip:x.tip||'',score:x.score||0,fb:x.fb||null});
+const rowToLog=r=>({id:r.id,ts:+r.ts,user:r.usr,name:r.aname,text:r.txt,kbId:r.kbid,title:r.title,cat:r.cat,result:r.result,matched:r.matched,tip:r.tip,score:r.score,fb:r.fb});
+async function loadCommon(){
+  const kb=await sb('ancito_kb?select=*');
+  if(kb.length)KB=kb;else if(KB.length)await pushTable('ancito_kb',KB);
+  const c=await sb('ancito_cfg?id=eq.main&select=*');
+  if(c[0])CFG={...CFG,adminUser:c[0].admin_user||CFG.adminUser,adminH:c[0].admin_h||null,th:c[0].th||CFG.th};
+  LS.set(K.kb,KB);
+}
+async function sbLog(){let out=[],o=0;for(;;){const r=await sb('ancito_log?select=*&order=ts.asc&limit=1000&offset='+o);out=out.concat(r);if(r.length<1000||o>=19000)break;o+=1000}return out.map(rowToLog)}
+async function loadAdmin(){USERS=(await sb('ancito_users?select=*')).map(rowToUser);LOG=await sbLog()}
+async function init(){
+  if(SB_ON){
+    $('#root').innerHTML='<div style="color:#fff;padding:40px;font-size:15px">Conectando con Supabase…</div>';
+    try{await loadCommon();if(SESS&&SESS.role==='admin')await loadAdmin()}catch(e){console.error(e);toast('Sin conexión con Supabase: se usan los datos locales')}
+  }
+  boot();
+}
+function sbCard(){return`<div class="card"><b>Supabase</b><p style="font-size:12.5px;color:var(--mut);margin:8px 0 12px">${SB_ON?'Conectado a: '+esc(SB_URL):'No configurado. Completá SB_URL y SB_KEY al inicio del código; mientras tanto se usa el almacenamiento local del navegador.'}</p><div class="acts"><button class="btn g" onclick="sbTest()">Probar conexión</button><button class="btn g" onclick="sbPushLocal()">Subir datos locales</button></div></div>`}
+async function sbTest(){if(!SB_ON)return toast('Falta configurar SB_URL y SB_KEY');try{await sb('ancito_kb?select=id&limit=1');toast('Conexión con Supabase correcta')}catch(e){toast('Error: '+String(e.message).slice(0,80))}}
+async function sbPushLocal(){
+  if(!SB_ON)return toast('Falta configurar SB_URL y SB_KEY');
+  try{
+    await upsert('ancito_kb',LS.get(K.kb,[]));
+    await upsert('ancito_users',await Promise.all(LS.get(K.users,[]).map(async u=>userToRow({...u,h:u.h||await hp(u.pass||'')}))));
+    await upsert('ancito_log',LS.get(K.log,[]).map(logToRow));
+    toast('Datos locales subidos a Supabase');
+  }catch(e){toast('Error: '+String(e.message).slice(0,80))}
+}
 
 /* ---------- 2. MOTOR DE COINCIDENCIAS (v2) ----------
    Reglas + sinónimos + ponderación TF-IDF (las palabras raras pesan más)
@@ -252,16 +315,23 @@ function loginView(){
   <button class="btn" style="width:100%;margin-top:10px;padding:12px">Ingresar</button>
   <p style="margin-top:18px;font-size:12px">¿No tenés usuario? Solicitalo al administrador.</p></form></div></div>`;
 }
-function doLogin(ev){
-  ev.preventDefault();const u=$('#lu').value.trim(),p=$('#lp').value;
-  if(u===CFG.adminUser&&p===CFG.adminPass){SESS={role:'admin',user:u,name:'Administrador'}}
-  else{
-    const a=USERS.find(x=>x.user===u&&x.pass===p);
-    if(!a){$('#le').textContent='Usuario o contraseña incorrectos.';return false}
-    if(!a.active){$('#le').textContent='Tu usuario está desactivado. Contactá al administrador.';return false}
-    SESS={role:'advisor',user:a.user,name:a.name}
-  }
-  SS.set('ancito_sess',SESS);VIEW='dash';boot();return false;
+async function doLogin(ev){
+  ev.preventDefault();const u=$('#lu').value.trim(),p=$('#lp').value,btn=ev.target.querySelector('button'),er=m=>{$('#le').textContent=m};
+  btn.disabled=true;
+  try{
+    const h=await hp(p),ah=CFG.adminH||await hp(CFG.adminPass||'Naranjo012$');
+    if(u===CFG.adminUser&&h===ah){SESS={role:'admin',user:u,name:'Administrador'};if(SB_ON)await loadAdmin()}
+    else{
+      let a;
+      if(SB_ON){const r=await sb('ancito_users?usr=eq.'+encodeURIComponent(u)+'&h=eq.'+h+'&select=*');a=r[0]&&rowToUser(r[0]);await loadCommon()}
+      else a=USERS.find(x=>x.user===u&&((x.h&&x.h===h)||x.pass===p));
+      if(!a)return er('Usuario o contraseña incorrectos.');
+      if(!a.active)return er('Tu usuario está desactivado. Contactá al administrador.');
+      SESS={role:'advisor',user:a.user,name:a.name};
+    }
+    SS.set('ancito_sess',SESS);VIEW='dash';boot();
+  }catch(e){er('Error de conexión con Supabase: '+String(e.message).slice(0,90))}
+  finally{btn.disabled=false}
 }
 function logout(){sessionStorage.removeItem('ancito_sess');sessionStorage.removeItem('ancito_chat');SESS=null;killCharts();loginView()}
 
@@ -305,16 +375,17 @@ function renderChat(typing){
   m.innerHTML=h;m.scrollTop=m.scrollHeight;
   const hl=$('#hl');if(hl)hl.innerHTML=CHAT.map((c,i)=>c.role==='u'?`<div class="it" onclick="document.getElementById('m${i}').scrollIntoView({behavior:'smooth'})">${esc(c.text.slice(0,70))}…</div>`:'').join('')||'<div style="font-size:12px;color:var(--mut)">Sin consultas aún</div>';
 }
-function fbk(i,v){CHAT[i].fb=v;SS.set('ancito_chat',CHAT);const l=LOG.find(x=>x.id===CHAT[i].r.logId);if(l){l.fb=v;save.log()}renderChat();toast('Gracias por tu valoración')}
+function fbk(i,v){CHAT[i].fb=v;SS.set('ancito_chat',CHAT);const l=LOG.find(x=>x.id===CHAT[i].r.logId);if(l){l.fb=v;save.log()}if(SB_ON)bg(sb('ancito_log?id=eq.'+CHAT[i].r.logId,{method:'PATCH',body:{fb:v},prefer:'return=minimal'}));renderChat();toast('Gracias por tu valoración')}
 function teach(id){const l=LOG.find(x=>x.id===id);PRE=l?l.text:'';go('add')}
 
 function rb(r){const c=r==='Retención exitosa'?'ok':(r==='Retención no exitosa'||r==='Baja concretada')?'no':(r==='No identificada'||r==='Gestión pendiente')?'w':'';return`<span class="badge ${c}">${esc(r)}</span>`}
 function send(){
   const ta=$('#ta'),text=ta.value.trim();if(!text||$('#sb').disabled)return;
   ta.value='';CHAT.push({role:'u',text});$('#sb').disabled=true;renderChat(true);
-  setTimeout(()=>{
+  setTimeout(async()=>{
+    if(SB_ON)try{await loadCommon()}catch(e){}
     const r=analyze(text);
-    const lid=uid();r.logId=lid;LOG.push({id:lid,ts:Date.now(),user:SESS.user,name:SESS.name,text,kbId:r.id||null,title:r.title,cat:r.area,result:r.result,matched:r.ok,tip:r.tip,score:r.score});save.log();
+    const lid=uid();r.logId=lid;LOG.push({id:lid,ts:Date.now(),user:SESS.user,name:SESS.name,text,kbId:r.id||null,title:r.title,cat:r.area,result:r.result,matched:r.ok,tip:r.tip,score:r.score});save.log();if(SB_ON)bg(sb('ancito_log',{method:'POST',body:logToRow(LOG[LOG.length-1]),prefer:'return=minimal'}));
     CHAT.push({role:'a',r});SS.set('ancito_chat',CHAT);$('#sb').disabled=false;renderChat();
   },750);
 }
@@ -330,12 +401,13 @@ function adminShell(){
   <a class="out" onclick="logout()"><span>${ic(IC.out)}</span>Cerrar sesión</a></aside><main class="main" id="mn"></main></div>`;
   go(VIEW);
 }
-function go(v,arg){
+async function go(v,arg){
   VIEW=v;killCharts();$('#sd').classList.remove('open');
   document.querySelectorAll('.side a[data-v]').forEach(a=>a.classList.toggle('on',a.dataset.v===(v==='edit'?'kb':v)));
   const f={dash:vDash,kb:vKB,add:()=>vForm(),edit:()=>vForm(arg),hist:vHist,stats:vStats,users:vUsers,cfg:vCfg}[v];
   const t=(NAV.find(n=>n[0]===v)||[0,0,'Editar tipificación'])[2];
-  $('#mn').innerHTML=`<div class="top"><div><button class="btn g s burger" onclick="$('#sd').classList.toggle('open')">☰</button> <h2 style="display:inline">${t}</h2></div><span class="badge">Admin · ${esc(SESS.user)}</span></div><div id="ct"></div>`;
+  $('#mn').innerHTML=`<div class="top"><div><button class="btn g s burger" onclick="$('#sd').classList.toggle('open')">☰</button> <h2 style="display:inline">${t}</h2></div><span class="badge">Admin · ${esc(SESS.user)} · ${SB_ON?'Supabase':'Local'}</span></div><div id="ct"></div>`;
+  if(SB_ON&&['dash','hist','stats'].includes(v)){$('#ct').innerHTML='<p>Cargando datos…</p>';try{LOG=await sbLog()}catch(e){toast('No se pudo leer Supabase')}}
   f();PRE='';
 }
 function killCharts(){CHARTS.forEach(c=>c.destroy());CHARTS=[]}
@@ -439,29 +511,29 @@ function vUsers(){
   <div class="card"><b>Asesores (${USERS.length})</b><div class="tw" style="margin-top:8px">${USERS.length?`<table><tr><th>Nombre</th><th>Usuario</th><th>Estado</th><th></th></tr>${USERS.map((u,i)=>`<tr><td>${esc(u.name)}</td><td>${esc(u.user)}</td><td><span class="badge ${u.active?'ok':'w'}">${u.active?'Activo':'Inactivo'}</span></td>
   <td><div class="acts"><button class="btn g s" onclick="togUser(${i})">${u.active?'Desactivar':'Activar'}</button><button class="btn g s" onclick="passUser(${i})">Contraseña</button><button class="btn d s" onclick="delUser(${i})">Eliminar</button></div></td></tr>`).join('')}</table>`:'<p style="color:var(--mut)">Aún no hay asesores creados.</p>'}</div></div></div>`;
 }
-function addUser(ev){
+async function addUser(ev){
   ev.preventDefault();const f=new FormData(ev.target),user=String(f.get('user')).trim(),name=String(f.get('name')).trim(),pass=String(f.get('pass'));
   if(user===CFG.adminUser||USERS.some(u=>u.user.toLowerCase()===user.toLowerCase())){$('#ue').textContent='Ese usuario ya existe.';return false}
-  USERS.push({id:uid(),name,user,pass,active:true,created:Date.now()});save.users();toast('Asesor creado');vUsers();return false;
+  USERS.push({id:uid(),name,user,h:await hp(pass),active:true,created:Date.now()});save.users();toast('Asesor creado');vUsers();return false;
 }
 function togUser(i){USERS[i].active=!USERS[i].active;save.users();vUsers()}
-function passUser(i){const p=prompt('Nueva contraseña para '+USERS[i].user+' (mín. 6):');if(p&&p.length>=6){USERS[i].pass=p;save.users();toast('Contraseña actualizada')}else if(p)toast('Mínimo 6 caracteres')}
+async function passUser(i){const p=prompt('Nueva contraseña para '+USERS[i].user+' (mín. 6):');if(p&&p.length>=6){USERS[i].h=await hp(p);delete USERS[i].pass;save.users();toast('Contraseña actualizada')}else if(p)toast('Mínimo 6 caracteres')}
 function delUser(i){if(confirm('¿Eliminar al asesor '+USERS[i].user+'?')){USERS.splice(i,1);save.users();vUsers()}}
 
 /* --- Configuración --- */
 function vCfg(){
   $('#ct').innerHTML=`<div class="grid c2"><form class="card" onsubmit="return saveCfg(event)"><b>Credenciales del administrador</b>
-  <label>Usuario</label><input name="u" value="${esc(CFG.adminUser)}" required><label>Contraseña</label><input name="p" value="${esc(CFG.adminPass)}" required>
+  <label>Usuario</label><input name="u" value="${esc(CFG.adminUser)}" required><label>Nueva contraseña (dejar vacío para no cambiarla)</label><input name="p" type="password" autocomplete="new-password">
   <label>Umbral de coincidencia (0–100). Más alto = más estricto</label><input type="number" name="th" min="5" max="95" value="${CFG.th}">
   <button class="btn" style="margin-top:14px">Guardar</button>
   <p style="font-size:11px;color:var(--mut);margin-top:10px">Aviso: las credenciales se guardan en el navegador sin cifrar: no es seguridad real. Migrar a backend para producción.</p></form>
-  <div class="card"><b>Datos</b><div class="acts" style="margin-top:12px"><button class="btn g" onclick="expKB()">Exportar base (JSON)</button><button class="btn d" onclick="if(confirm('¿Borrar todo el historial de consultas?')){LOG=[];save.log();toast('Historial borrado')}">Borrar historial</button><button class="btn d" onclick="if(confirm('¿Restaurar la base de ejemplo? Se pierden tus cargas.')){KB=seedKB();save.kb();toast('Base restaurada')}">Restaurar base inicial</button></div></div></div>`;
+  <div class="card"><b>Datos</b><div class="acts" style="margin-top:12px"><button class="btn g" onclick="expKB()">Exportar base (JSON)</button><button class="btn d" onclick="if(confirm('¿Borrar todo el historial de consultas?')){LOG=[];save.log();if(SB_ON)bg(sb('ancito_log?id=not.is.null',{method:'DELETE'}));toast('Historial borrado')}">Borrar historial</button><button class="btn d" onclick="if(confirm('¿Restaurar la base de ejemplo? Se pierden tus cargas.')){KB=seedKB();save.kb();toast('Base restaurada')}">Restaurar base inicial</button></div></div>${sbCard()}</div>`;
 }
-function saveCfg(ev){ev.preventDefault();const f=new FormData(ev.target);CFG.adminUser=String(f.get('u')).trim();CFG.adminPass=String(f.get('p'));CFG.th=Math.max(5,Math.min(95,+f.get('th')||25));save.cfg();toast('Configuración guardada');return false}
+async function saveCfg(ev){ev.preventDefault();const f=new FormData(ev.target),pw=String(f.get('p')||'');CFG.adminUser=String(f.get('u')).trim();if(pw){CFG.adminH=await hp(pw);delete CFG.adminPass}CFG.th=Math.max(5,Math.min(95,+f.get('th')||30));save.cfg();toast('Configuración guardada');return false}
 function expKB(){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(KB,null,2)],{type:'application/json'}));a.download='ancito_base_conocimientos.json';a.click()}
 
 if(typeof Chart!=='undefined'){Chart.defaults.font.family='Inter,system-ui,sans-serif';Chart.defaults.color='#64748b'}
-boot();
+init();
 </script>
 </body>
 </html>
